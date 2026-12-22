@@ -2,6 +2,26 @@ const express = require("express");
 const multer = require("multer");
 const path = require("node:path");
 const fs = require("node:fs");
+const Database = require("better-sqlite3");
+
+const db = new Database("./db/data.db");
+const query = `
+CREATE TABLE IF NOT EXISTS images (
+  id INTEGER PRIMARY KEY,
+  original_name TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  size INTEGER,
+  mimetype TEXT,
+  created_at TEXT
+  )
+`;
+
+try {
+  db.exec(query);
+  console.log("Tabla images lista");
+} catch (err) {
+  console.error("Error al crear la tabla:", err.message);
+}
 
 const app = express();
 const port = process.env.PORT || 3000;
@@ -32,14 +52,40 @@ const upload = multer({
 
 //creando rutas
 app.get("/", (req, res) => {
-  res.send("hola server");
+  res.json({ message: "server active" });
+});
+
+app.get("/api/images", (req, res) => {
+  //get all images form db
+  const queryAllImages = `SELECT * FROM images`;
+  const images = db.prepare(queryAllImages).all();
+
+  try {
+    res.status(200).json({
+      images: images,
+    });
+  } catch (e) {
+    res.status(400).json({ message: e.message });
+  }
 });
 
 app.post("/api/images", upload.single("image"), (req, res) => {
   if (req.file) {
+    console.log(req.file);
+    const queryInsertImage = `INSERT INTO images (filename, original_name, size, mimetype, created_at) VALUES (?,?, ?,?,?)`;
+    const insertImage = db.prepare(queryInsertImage);
     const fileName = req.file.filename;
     const fileUrl = `http://localhost:${port}/files/${req.file.filename}`;
+
+    const info = insertImage.run(
+      req.file.filename,
+      req.file.originalname,
+      req.file.size,
+      req.file.mimetype,
+      `${Date.now()}`,
+    );
     res.status(200).json({
+      id: info.lastInsertRowid,
       message: `file uploaded successfully: ${fileName}`,
       url: fileUrl,
     });
