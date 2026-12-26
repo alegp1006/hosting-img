@@ -4,6 +4,12 @@ const path = require("node:path");
 const fs = require("node:fs");
 const Database = require("better-sqlite3");
 
+// validation => uploads and db  folder exists
+const dbDir = path.join(__dirname, "bd");
+const uploadsDir = path.join(__dirname, "images");
+fs.mkdirSync(dbDir, { recursive: true });
+fs.mkdirSync(uploadsDir, { recursive: true });
+
 const db = new Database("./db/data.db");
 const query = `
 CREATE TABLE IF NOT EXISTS images (
@@ -25,13 +31,14 @@ try {
 
 const app = express();
 const port = process.env.PORT || 3000;
-app.use("/files", express.static("images"));
 
-// Ensure uploads folder exists
-const uploadsDir = path.join(__dirname, "images");
-if (!fs.existsSync(uploadsDir)) {
-  fs.mkdirSync(uploadsDir);
-}
+app.use(
+  "imagee",
+  express.static(uploadsDir, {
+    maxAge: "1y",
+    index: false,
+  }),
+);
 
 //setting storage engine
 const storageEngine = multer.diskStorage({
@@ -101,7 +108,7 @@ app.get("/healt", (req, res) => {
 });
 
 //start server in port 3000
-app.listen(3000, () => {
+app.listen(port, () => {
   console.log(`servider iniciado y escuhando el puerto ${port}...`);
 });
 
@@ -112,10 +119,10 @@ const checkFileType = function (file, cb) {
 
   //check extension type
   const extName = fileType.test(path.extname(file.originalname).toLowerCase());
-
+  const mimeOk = /^image\/(jpeg|png|gif|svg\+xml|webp)$/i.test(file.mimetype);
   const mimeType = fileType.test(file.mimetype);
 
-  if (mimeType && extName) {
+  if (mimeType && extName && mimeOk) {
     return cb(null, true);
   } else {
     cb(
