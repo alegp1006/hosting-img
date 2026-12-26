@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const Database = require("better-sqlite3");
 
 // validation => uploads and db  folder exists
-const dbDir = path.join(__dirname, "bd");
+const dbDir = path.join(__dirname, "db");
 const uploadsDir = path.join(__dirname, "images");
 fs.mkdirSync(dbDir, { recursive: true });
 fs.mkdirSync(uploadsDir, { recursive: true });
@@ -33,7 +33,7 @@ const app = express();
 const port = process.env.PORT || 3000;
 
 app.use(
-  "imagee",
+  "/images",
   express.static(uploadsDir, {
     maxAge: "1y",
     index: false,
@@ -76,13 +76,35 @@ app.get("/api/images", (req, res) => {
   }
 });
 
+app.get("/api/uploads", (req, res) => {
+  try {
+    const baseUrl = getBaseUrl(req);
+
+    const rows = db
+      .prepare("SELECT filename FROM images ORDER BY id DESC")
+      .all();
+
+    const uploads = rows.map(
+      (row) => `${baseUrl}/images/${encodeURIComponent(row.filename)}`,
+    );
+
+    res.json({
+      count: uploads.length,
+      uploads,
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
 app.post("/api/images", upload.single("image"), (req, res) => {
   if (req.file) {
     console.log(req.file);
     const queryInsertImage = `INSERT INTO images (filename, original_name, size, mimetype, created_at) VALUES (?,?, ?,?,?)`;
     const insertImage = db.prepare(queryInsertImage);
     const fileName = req.file.filename;
-    const fileUrl = `http://localhost:${port}/files/${req.file.filename}`;
+    const baseUrl = getBaseUrl(req);
+    const fileUrl = `${baseUrl}/images/${encodeURIComponent(req.file.filename)}`;
 
     const info = insertImage.run(
       req.file.filename,
@@ -115,12 +137,12 @@ app.listen(port, () => {
 //check files
 const checkFileType = function (file, cb) {
   //allowed file extensions   eb
-  const fileType = /jpeg|jpg|png|gif|svg/;
+  const fileType = /\.(jpe?g|png|gif|svg|webp)$/;
+  const mimeOk = /^image\/(jpeg|png|gif|svg\+xml|webp)$/i.test(file.mimetype);
 
   //check extension type
-  const extName = fileType.test(path.extname(file.originalname).toLowerCase());
-  const mimeOk = /^image\/(jpeg|png|gif|svg\+xml|webp)$/i.test(file.mimetype);
   const mimeType = fileType.test(file.mimetype);
+  const extName = fileType.test(path.extname(file.originalname).toLowerCase());
 
   if (mimeType && extName && mimeOk) {
     return cb(null, true);
@@ -133,3 +155,10 @@ const checkFileType = function (file, cb) {
     );
   }
 };
+
+function getBaseUrl(req) {
+  return (
+    process.env.PUBLIC_BASE_URL?.replace(/\/+$/, "") ||
+    `${req.protocol}://${req.get("host")}`
+  );
+}
