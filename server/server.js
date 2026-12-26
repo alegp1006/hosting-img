@@ -21,17 +21,40 @@ CREATE TABLE IF NOT EXISTS images (
   created_at TEXT
   )
 `;
+const registerQuery = `
+  CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY,
+    action TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    status_code INTEGER,
+    target_id INTEGER,
+    filename TEXT,
+    ip TEXT,
+    duration_ms INTEGER,
+    details TEXT,
+    created_at TEXT NOT NULL
+  )
+`;
 
 try {
+  db.exec(registerQuery);
   db.exec(query);
   console.log("Tabla images lista");
 } catch (err) {
   console.error("Error al crear la tabla:", err.message);
 }
 
+const insertAuditLog = db.prepare(`
+  INSERT INTO audit_logs (
+    action, method, path, status_code, target_id, filename, ip, duration_ms, details, created_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+
 const app = express();
 const port = process.env.PORT || 3000;
 
+// midleware to serve a static folder
 app.use(
   "/images",
   express.static(uploadsDir, {
@@ -39,6 +62,40 @@ app.use(
     index: false,
   }),
 );
+
+//midleware to set register actions
+app.use((req, res, next) => {
+  const start = Date.now();
+
+  res.on("finish", () => {
+    // Opcional: evitar llenar la tabla con /healt o archivos estáticos
+    if (req.path === "/healt" || req.path.startsWith("/images/")) {
+      return;
+    }
+
+    const durationMs = Date.now() - start;
+    const extra = res.locals.audit || {};
+
+    try {
+      insertAuditLog.run(
+        extra.action || "http_request",
+        req.method,
+        req.originalUrl,
+        res.statusCode,
+        extra.targetId ?? null,
+        extra.filename ?? null,
+        req.ip || req.socket.remoteAddress || null,
+        durationMs,
+        extra.details ? JSON.stringify(extra.details) : null,
+        new Date().toISOString(),
+      );
+    } catch (err) {
+      console.error("Error guardando audit_log:", err.message);
+    }
+  });
+
+  next();
+});
 
 //setting storage engine
 const storageEngine = multer.diskStorage({
@@ -97,6 +154,17 @@ app.get("/api/uploads", (req, res) => {
   }
 });
 
+app.get("/api/audit-logs", (req, res) => {
+  try {
+    const logs = db
+      .prepare("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100")
+      .all();
+    res.json({ count: logs.length, logs });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
 app.post("/api/images", upload.single("image"), (req, res) => {
   if (req.file) {
     console.log(req.file);
@@ -113,6 +181,14 @@ app.post("/api/images", upload.single("image"), (req, res) => {
       req.file.mimetype,
       `${Date.now()}`,
     );
+
+    res.locals.audit = {
+      action: "image_uploaded",
+      targetId: Number(info.lastInsertRowid),
+      filename: req.file.filename,
+      details: { size: req.file.size, mimetype: req.file.mimetype },
+    };
+
     res.status(200).json({
       id: info.lastInsertRowid,
       message: `file uploaded successfully: ${fileName}`,
@@ -121,6 +197,79 @@ app.post("/api/images", upload.single("image"), (req, res) => {
   } else {
     res.status(400).send("please upload a valid image");
   }
+});
+
+app.delete("/api/images/:id", async (req, res) => {
+  const id = Number(req.params.id);
+
+  if (!Number.isInteger(id) || id <= 0) {
+    res.locals.audit = {
+      action: "image_delete_rejected",
+      details: { reason: "invalid_id", rawId: req.params.id },
+    };
+    return res.status(400).json({ message: "ID invalido" });
+  }
+
+  const image = db
+    .prepare("SELECT id, filename, original_name FROM images WHERE id = ?")
+    .get(id);
+
+  if (!image) {
+    res.locals.audit = {
+      action: "image_delete_not_found",
+      targetId: id,
+    };
+    return res.status(404).json({ message: "Imagen no encontrada" });
+  }
+
+  // Asegura que el archivo quede dentro de uploadsDir
+  const safeName = path.basename(image.filename);
+  const filePath = path.resolve(uploadsDir, safeName);
+  const resolvedUploadsDir = path.resolve(uploadsDir) + path.sep;
+
+  if (!filePath.startsWith(resolvedUploadsDir)) {
+    return res.status(400).json({ message: "Ruta de archivo no permitida" });
+  }
+
+  let deletedFromDisk = false;
+
+  try {
+    await fs.promises.unlink(filePath);
+    deletedFromDisk = true;
+  } catch (err) {
+    if (err.code !== "ENOENT") {
+      console.error("Error borrando archivo:", err);
+      res.locals.audit = {
+        action: "image_delete_error",
+        targetId: image.id,
+        filename: image.filename,
+        details: { code: err.code, message: err.message },
+      };
+      return res
+        .status(500)
+        .json({ message: "No se pudo borrar el archivo en disco" });
+    }
+  }
+
+  const info = db.prepare("DELETE FROM images WHERE id = ?").run(id);
+
+  res.locals.audit = {
+    action: "image_deleted",
+    targetId: image.id,
+    filename: image.filename,
+    details: {
+      deletedFromDisk,
+      deletedRows: info.changes,
+      originalName: image.original_name,
+    },
+  };
+
+  return res.status(200).json({
+    deleted: info.changes > 0,
+    id: image.id,
+    filename: image.filename,
+    deletedFromDisk,
+  });
 });
 
 app.get("/healt", (req, res) => {
@@ -136,24 +285,23 @@ app.listen(port, () => {
 
 //check files
 const checkFileType = function (file, cb) {
-  //allowed file extensions   eb
-  const fileType = /\.(jpe?g|png|gif|svg|webp)$/;
-  const mimeOk = /^image\/(jpeg|png|gif|svg\+xml|webp)$/i.test(file.mimetype);
+  const allowedExt = /\.(jpe?g|png|gif|svg|webp)$/i;
+  const allowedMime = /^image\/(jpeg|png|gif|svg\+xml|webp)$/i;
 
-  //check extension type
-  const mimeType = fileType.test(file.mimetype);
-  const extName = fileType.test(path.extname(file.originalname).toLowerCase());
+  const extName = allowedExt.test(
+    path.extname(file.originalname).toLowerCase(),
+  );
+  const mimeType = allowedMime.test(file.mimetype);
 
-  if (mimeType && extName && mimeOk) {
+  if (extName && mimeType) {
     return cb(null, true);
-  } else {
-    cb(
-      `Error: You can only upload Images:
-        mimeType=>${mimeType},
-        extName=>${extName},
-       `,
-    );
   }
+
+  cb(
+    new Error(
+      `Error: You can only upload Images (mimeType=${file.mimetype}, extName=${extName})`,
+    ),
+  );
 };
 
 function getBaseUrl(req) {
