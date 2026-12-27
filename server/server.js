@@ -278,6 +278,10 @@ app.get("/healt", (req, res) => {
     .send("servidor esta activo y funcionando al 100% 🟢");
 });
 
+app.use((req, res) => {
+  res.send("<h1>404 not found</h1>");
+});
+
 //start server in port 3000
 app.listen(port, () => {
   console.log(`servider iniciado y escuhando el puerto ${port}...`);
